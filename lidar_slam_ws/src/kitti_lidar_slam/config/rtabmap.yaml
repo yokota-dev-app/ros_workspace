@@ -1,0 +1,76 @@
+icp_odometry:
+  ros__parameters:
+    use_sim_time: true
+
+    # LiDAR frame
+    frame_id: "velodyne"
+    odom_frame_id: "icp_odom"
+
+    # ROS QoS
+    qos: 1
+
+    # Transform
+    wait_for_transform: 0.2
+
+    # ICP parameters
+    Icp/PointToPlane: "true"
+    Icp/Iterations: "10"
+    Icp/VoxelSize: "0.5"
+    Icp/Epsilon: "0.001"
+    Icp/PointToPlaneK: "20"
+    Icp/PointToPlaneRadius: "0"
+    Icp/MaxTranslation: "3"
+    Icp/MaxCorrespondenceDistance: "5.0"
+    Icp/Strategy: "1"
+    Icp/OutlierRatio: "0.7"
+
+    # Odometry
+    Odom/ScanKeyFrameThr: "0.4"
+    OdomF2M/ScanSubtractRadius: "0.5"
+    OdomF2M/ScanMaxSize: "15000"
+    OdomF2M/BundleAdjustment: "false"
+
+    Icp/CorrespondenceRatio: "0.01"
+
+rtabmap:
+  ros__parameters:
+    use_sim_time: true
+
+    frame_id: "velodyne"
+    map_frame_id: "map"
+
+    subscribe_depth: false
+    subscribe_rgb: false
+    subscribe_odom_info: true
+    subscribe_scan_cloud: true
+
+    qos: 1
+    wait_for_transform: 0.2
+
+    # Registration
+    Reg/Strategy: "1"
+
+    # Loop closure
+    RGBD/ProximityBySpace: "true"
+    RGBD/ProximityByTime: "false"
+    RGBD/ProximityMaxGraphDepth: "0"
+    RGBD/ProximityPathMaxNeighbors: "1"
+    RGBD/ProximityAngle: "0"
+
+    # Node creation
+    RGBD/LinearUpdate: "0.05"
+    RGBD/AngularUpdate: "0.05"
+
+    # Memory
+    Mem/STMSize: "30"
+    Mem/NotLinkedNodesKept: "false"
+
+    # Disable 2D occupancy grid
+    RGBD/CreateOccupancyGrid: "false"
+
+    # Loop closure verification
+    Icp/CorrespondenceRatio: "0.2"
+
+    # Graph optimization
+    RGBD/OptimizeFromGraphEnd: "false"
+    RGBD/OptimizeMaxError: "4"
