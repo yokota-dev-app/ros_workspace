@@ -105,7 +105,148 @@ def voxel_downsample_xyzi(
 
 
 # ==========================================
-# 2. MCAPファイルからのデータ読み込み関数
+# 2. Scan Context (大域的ループ検出記述子)
+# ==========================================
+class ScanContextManager:
+    """
+    3D点群から極座標グリッド記述子(Scan Context)とRing Keyを生成し、
+    オドメトリのドリフトが大きくても大域的なループ候補と初期Yaw角を高速検出する。
+    """
+
+    def __init__(
+        self,
+        num_rings: int = 20,
+        num_sectors: int = 60,
+        max_radius: float = 80.0,
+        lidar_height: float = 1.73,
+    ):
+        self.num_rings = num_rings
+        self.num_sectors = num_sectors
+        self.max_radius = max_radius
+        self.lidar_height = lidar_height
+        self.descriptors = []  # list of (num_rings, num_sectors)
+        self.ring_keys = []    # list of (num_rings,)
+
+    def make_descriptor(self, pts: np.ndarray) -> np.ndarray:
+        xyz = pts[:, :3]
+        r = np.hypot(xyz[:, 0], xyz[:, 1])
+        valid = (r > 1.0) & (r < self.max_radius)
+        xyz = xyz[valid]
+        r = r[valid]
+
+        if len(xyz) == 0:
+            return np.zeros((self.num_rings, self.num_sectors), dtype=np.float32)
+
+        # 地面基準の高さにシフト (KITTI Velodyne高さは約1.73m)
+        z = xyz[:, 2] + self.lidar_height
+        theta = np.arctan2(xyz[:, 1], xyz[:, 0]) + np.pi  # [0, 2*pi]
+
+        ring_idx = np.clip(
+            (r / self.max_radius * self.num_rings).astype(np.int32),
+            0,
+            self.num_rings - 1,
+        )
+        sector_idx = np.clip(
+            (theta / (2.0 * np.pi) * self.num_sectors).astype(np.int32),
+            0,
+            self.num_sectors - 1,
+        )
+
+        # 各セルの最大高さを高速集計
+        sc = np.zeros((self.num_rings, self.num_sectors), dtype=np.float32)
+        np.maximum.at(sc, (ring_idx, sector_idx), np.maximum(z, 0.0))
+        return sc
+
+    def add_keyframe(self, pts: np.ndarray):
+        sc = self.make_descriptor(pts)
+        # Ring Key: 各リングの非ゼロセル割合（回転不変な1次元特徴ベクトル）
+        ring_key = np.count_nonzero(sc, axis=1).astype(np.float32) / self.num_sectors
+        self.descriptors.append(sc)
+        self.ring_keys.append(ring_key)
+
+    @staticmethod
+    def _sc_distance(sc1: np.ndarray, sc2: np.ndarray):
+        """列方向のコサイン距離による類似度評価（高速列シフト探索）"""
+        num_sectors = sc1.shape[1]
+        norm1 = np.linalg.norm(sc1, axis=0) + 1e-6
+        norm2 = np.linalg.norm(sc2, axis=0) + 1e-6
+        sc1_n = sc1 / norm1
+        sc2_n = sc2 / norm2
+
+        # まずセクターごとの総和ベクトルで最適なYawシフト量を高速推定
+        sig1 = np.sum(sc1_n, axis=0)
+        sig2 = np.sum(sc2_n, axis=0)
+        best_shift = 0
+        best_corr = -1e9
+        for shift in range(num_sectors):
+            corr = np.dot(sig1, np.roll(sig2, shift))
+            if corr > best_corr:
+                best_corr = corr
+                best_shift = shift
+
+        # 推定シフト周辺 (±2セクター) で厳密なコサイン距離を計算
+        min_dist = 1.0
+        final_shift = best_shift
+        for offset in range(-2, 3):
+            s = (best_shift + offset) % num_sectors
+            sc2_shifted = np.roll(sc2_n, s, axis=1)
+            valid_cols = (norm1 > 1e-3) & (np.roll(norm2, s) > 1e-3)
+            if not np.any(valid_cols):
+                continue
+            cos_sim = np.sum(
+                sc1_n[:, valid_cols] * sc2_shifted[:, valid_cols], axis=0
+            )
+            dist = 1.0 - float(np.mean(cos_sim))
+            if dist < min_dist:
+                min_dist = dist
+                final_shift = s
+
+        yaw_diff_rad = final_shift * (2.0 * np.pi / num_sectors)
+        if yaw_diff_rad > np.pi:
+            yaw_diff_rad -= 2.0 * np.pi
+        return min_dist, yaw_diff_rad
+
+    def detect_loop(
+        self,
+        curr_idx: int,
+        exclude_recent: int = 30,
+        top_k: int = 5,
+        sc_dist_thresh: float = 0.35,
+    ):
+        """
+        curr_idx の Scan Context に最も類似する過去キーフレームを大域探索する。
+        戻り値: (matched_prev_id, sc_dist, init_yaw_rad) または None
+        """
+        if curr_idx <= exclude_recent:
+            return None
+
+        curr_rk = self.ring_keys[curr_idx]
+        curr_sc = self.descriptors[curr_idx]
+
+        # 1. Ring Key のL2距離で上位 top_k 候補に高速絞り込み
+        cand_rks = np.array(self.ring_keys[: curr_idx - exclude_recent])
+        rk_dists = np.linalg.norm(cand_rks - curr_rk, axis=1)
+        top_indices = np.argsort(rk_dists)[:top_k]
+
+        # 2. Scan Context 厳密比較でベストマッチと初期Yaw角を決定
+        best_id = None
+        best_dist = sc_dist_thresh
+        best_yaw = 0.0
+
+        for cand_id in top_indices:
+            dist, yaw_rad = self._sc_distance(curr_sc, self.descriptors[cand_id])
+            if dist < best_dist:
+                best_dist = dist
+                best_id = int(cand_id)
+                best_yaw = yaw_rad
+
+        if best_id is not None:
+            return best_id, best_dist, best_yaw
+        return None
+
+
+# ==========================================
+# 3. MCAPファイルからのデータ読み込み関数
 # ==========================================
 def load_kitti_mcap(bag_dir: str):
     clouds = []
@@ -160,10 +301,9 @@ def load_kitti_mcap(bag_dir: str):
 
 
 # ==========================================
-# 3. サブマップ構築 & 2段階精密ICP (誤検出フィルタ付き)
+# 4. サブマップ構築 & 2段階精密ICP (Scan Context初期Yaw対応)
 # ==========================================
 def build_local_submap(keyframes, center_idx: int, window: int = 5):
-    """center_idx の前後 window フレームを center_idx 座標系に統合した密なサブマップを生成"""
     center_pose_inv = np.linalg.inv(keyframes[center_idx]["pose"])
     start_idx = max(0, center_idx - window)
     end_idx = min(len(keyframes), center_idx + window + 1)
@@ -181,16 +321,13 @@ def build_local_submap(keyframes, center_idx: int, window: int = 5):
 def compute_submap_loop_icp(
     source_pts,
     target_submap_pts,
-    init_source_pose,
-    init_target_pose,
+    init_rel_pose,
     voxel_size=0.4,
 ):
     """
-    Scan-to-Submap の2段階 Point-to-Plane ICP。
-    厳格な fitness / inlier_rmse / 姿勢変化量チェックにより誤マッチングを排除する。
+    Scan Context から得た初期相対姿勢 (init_rel_pose) を起点に、
+    2段階 Point-to-Plane ICP で精密な相対変換を計算する。
     """
-    init_rel_pose = np.linalg.inv(init_target_pose) @ init_source_pose
-
     src_pcd = o3d.geometry.PointCloud()
     src_pcd.points = o3d.utility.Vector3dVector(
         source_pts[:, :3].astype(np.float64)
@@ -204,15 +341,15 @@ def compute_submap_loop_icp(
         o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2.5, max_nn=30)
     )
 
-    # 第1段階: 粗い探索距離 (1.5m) で大まかに収束
+    # 第1段階: 粗い探索距離 (2.5m) で大域的な位置ズレを吸収
     reg_coarse = o3d.pipelines.registration.registration_icp(
         src_pcd,
         tgt_pcd,
-        max_correspondence_distance=1.5,
+        max_correspondence_distance=2.5,
         init=init_rel_pose,
         estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
         criteria=o3d.pipelines.registration.ICPConvergenceCriteria(
-            max_iteration=30
+            max_iteration=40
         ),
     )
 
@@ -228,28 +365,20 @@ def compute_submap_loop_icp(
         ),
     )
 
-    # 幾何学的整合性チェック: 初期オドメトリ相対姿勢から極端に飛びすぎていないか確認
-    delta_T = np.linalg.inv(init_rel_pose) @ reg_fine.transformation
-    delta_trans = np.linalg.norm(delta_T[:3, 3])
-    delta_rot_deg = np.degrees(
-        np.linalg.norm(Rotation.from_matrix(delta_T[:3, :3]).as_rotvec())
-    )
-
-    # 厳格な採用基準 (重なり率 >= 0.78, RMSE <= 0.32m, 補正量の上限チェック)
-    is_valid = (
-        reg_fine.fitness >= 0.78
-        and reg_fine.inlier_rmse <= 0.32
-        and delta_trans < 6.0
-        and delta_rot_deg < 25.0
-    )
-
+    # 厳格な採用基準 (重なり率 >= 0.78, RMSE <= 0.32m)
+    is_valid = reg_fine.fitness >= 0.78 and reg_fine.inlier_rmse <= 0.32
     if is_valid:
-        return True, reg_fine.transformation, reg_fine.fitness, reg_fine.inlier_rmse
+        return (
+            True,
+            reg_fine.transformation,
+            reg_fine.fitness,
+            reg_fine.inlier_rmse,
+        )
     return False, None, reg_fine.fitness, reg_fine.inlier_rmse
 
 
 # ==========================================
-# 4. GTSAM専用ワーカープロセス (局所形状重視 + Cauchyロバストカーネル)
+# 5. GTSAM専用ワーカープロセス
 # ==========================================
 def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, out_npy_path):
     import gtsam
@@ -257,11 +386,9 @@ def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, out_npy_path):
     graph = gtsam.NonlinearFactorGraph()
     initial_estimate = gtsam.Values()
 
-    # KISS-ICPの局所オドメトリは高精度なためノイズを小さく設定（道路の局所的な歪みを防止）
     odom_noise = gtsam.noiseModel.Diagonal.Sigmas(
         np.array([0.01, 0.01, 0.01, 0.03, 0.03, 0.03])
     )
-    # ループエッジはオドメトリよりやや緩めの重み＋外れ値耐性の高いCauchyカーネルを適用
     base_loop_noise = gtsam.noiseModel.Diagonal.Sigmas(
         np.array([0.03, 0.03, 0.03, 0.10, 0.10, 0.10])
     )
@@ -303,7 +430,7 @@ def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, out_npy_path):
 
 
 # ==========================================
-# 5. メインSLAMパイプライン
+# 6. メインSLAMパイプライン
 # ==========================================
 def main():
     bag_path = "kitti_00_all_bag/"
@@ -317,11 +444,15 @@ def main():
     config.mapping.voxel_size = 1.0
     odometry = KissICP(config=config)
 
+    sc_manager = ScanContextManager(
+        num_rings=20, num_sectors=60, max_radius=80.0, lidar_height=1.73
+    )
+
     odom_poses = []
     keyframes = []
     keyframe_dist_thresh = 2.0
 
-    print("Running KISS-ICP Odometry...")
+    print("Running KISS-ICP Odometry & Building Scan Context...")
     for i, xyzi in enumerate(clouds):
         xyz_f64 = xyzi[:, :3].astype(np.float64)
         timestamps = np.zeros(len(xyz_f64))
@@ -343,6 +474,9 @@ def main():
                 is_kf = True
 
         if is_kf:
+            # Scan Context は元の高密度スキャンから記述子を生成
+            sc_manager.add_keyframe(xyzi)
+
             ds_xyz, ds_int = voxel_downsample_xyzi(
                 xyzi[:, :3], xyzi[:, 3], voxel_size=0.2
             )
@@ -356,12 +490,12 @@ def main():
 
     del clouds
     gc.collect()
-    print(f"Extracted {len(keyframes)} keyframes.")
+    print(f"Extracted {len(keyframes)} keyframes with Scan Context descriptors.")
 
-    # --- バックエンド: サブマップICP + 時間的連続性フィルタ ---
+    # --- バックエンド: Scan Context 大域検索 + サブマップICP ---
     keyframes_poses = [kf["pose"] for kf in keyframes]
     odom_edges = []
-    raw_loop_candidates = []  # (prev_id, curr_id, rel_pose, dist, fitness, rmse)
+    raw_loop_candidates = []  # (prev_id, curr_id, rel_pose, sc_dist, fitness, rmse)
     submap_cache = {}
 
     for kf in keyframes:
@@ -374,43 +508,59 @@ def main():
             rel_pose = np.linalg.inv(prev_pose) @ pose
             odom_edges.append((kf_id - 1, kf_id, rel_pose))
 
-        # 近接する過去キーフレームから最も近い候補を探索
-        best_cand = None
-        min_dist = 10.0
-        for prev_id in range(0, kf_id - 20):
-            prev_pose = keyframes[prev_id]["pose"]
-            dist = np.linalg.norm(pose[:3, 3] - prev_pose[:3, 3])
-            if dist < min_dist:
-                min_dist = dist
-                best_cand = (prev_id, dist)
+        # 距離制限なしで Scan Context により大域的にループ候補を検索
+        sc_match = sc_manager.detect_loop(
+            curr_idx=kf_id, exclude_recent=30, top_k=5, sc_dist_thresh=0.35
+        )
 
-        if best_cand is not None:
-            prev_id, dist = best_cand
+        if sc_match is not None:
+            prev_id, sc_dist, init_yaw = sc_match
+            prev_pose = keyframes[prev_id]["pose"]
+
+            # あまりにも遠すぎる誤マッチ(例: 40m以上の累積ドリフト超過)のみ安全フィルタで除外
+            odom_dist = np.linalg.norm(pose[:3, 3] - prev_pose[:3, 3])
+            if odom_dist > 40.0:
+                continue
+
             if prev_id not in submap_cache:
                 submap_cache[prev_id] = build_local_submap(
                     keyframes, prev_id, window=5
                 )
 
+            # Scan Context が推定した初期Yaw回転角を反映した初期相対姿勢を構築
+            # (同じ場所に戻った前提なので並進初期値は0、回転は推定Yaw角を使用)
+            init_rel_pose = np.eye(4)
+            init_rel_pose[:3, :3] = Rotation.from_euler(
+                "z", -init_yaw
+            ).as_matrix()
+
             success, rel_loop_pose, fitness, rmse = compute_submap_loop_icp(
-                xyzi, submap_cache[prev_id], pose, keyframes[prev_id]["pose"]
+                xyzi, submap_cache[prev_id], init_rel_pose
             )
             if success:
                 raw_loop_candidates.append(
-                    (prev_id, kf_id, rel_loop_pose, dist, fitness, rmse)
+                    (prev_id, kf_id, rel_loop_pose, sc_dist, fitness, rmse)
                 )
 
-    # 時間的連続性フィルタ: 前後3キーフレーム以内に同様のループ検出があるものだけを採用（単発の誤検出を除去）
+    # 時間的連続性フィルタ: 前後3キーフレーム以内に同様のループ検出があるペアのみ確定
     loop_edges = []
     valid_curr_ids = {c[1] for c in raw_loop_candidates}
-    for prev_id, curr_id, rel_loop_pose, dist, fitness, rmse in raw_loop_candidates:
+    for (
+        prev_id,
+        curr_id,
+        rel_loop_pose,
+        sc_dist,
+        fitness,
+        rmse,
+    ) in raw_loop_candidates:
         has_neighbor = any(
             (curr_id + offset) in valid_curr_ids
             for offset in (-3, -2, -1, 1, 2, 3)
         )
         if has_neighbor:
             print(
-                f"Verified Loop: KF {curr_id} <-> {prev_id} "
-                f"(dist={dist:.2f}m, fitness={fitness:.3f}, rmse={rmse:.3f}m)"
+                f"SC Loop Verified: KF {curr_id} <-> {prev_id} "
+                f"(sc_dist={sc_dist:.3f}, fitness={fitness:.3f}, rmse={rmse:.3f}m)"
             )
             loop_edges.append((prev_id, curr_id, rel_loop_pose))
 
@@ -418,8 +568,8 @@ def main():
     gc.collect()
 
     print(
-        f"Optimizing pose graph with {len(loop_edges)} verified loop closures"
-        f" (filtered from {len(raw_loop_candidates)} candidates)..."
+        f"Optimizing pose graph with {len(loop_edges)} verified Scan Context"
+        f" loop closures (from {len(raw_loop_candidates)} candidates)..."
     )
     tmp_npy = "/tmp/gtsam_optimized_poses.npy"
     if os.path.exists(tmp_npy):
@@ -480,7 +630,7 @@ def main():
         voxel_size=0.3,
     )
 
-    # save_xyzi_ply("map_optimized.ply", ds_xyz, ds_intensity)
+    save_xyzi_ply("map_optimized.ply", ds_xyz, ds_intensity)
     save_xyzi_pcd("map_optimized.pcd", ds_xyz, ds_intensity)
     print(
         f"Saved high-precision 3D maps ({len(ds_xyz)} points, XYZI) to"
@@ -500,7 +650,7 @@ def main():
         opt_xy[:, 1],
         "-o",
         markersize=3,
-        label="Optimized SLAM (Submap + GTSAM)",
+        label="Optimized SLAM (Scan Context + GTSAM)",
     )
 
     if len(gt_poses) > 0:
@@ -513,7 +663,7 @@ def main():
 
     plt.xlabel("X [m]")
     plt.ylabel("Y [m]")
-    plt.title("KITTI LiDAR SLAM Trajectory (Refined)")
+    plt.title("KITTI LiDAR SLAM Trajectory (Scan Context)")
     plt.legend()
     plt.axis("equal")
     plt.grid(True)
