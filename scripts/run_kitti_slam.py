@@ -1,4 +1,5 @@
 import multiprocessing as mp
+import os
 from pathlib import Path
 from kiss_icp.config import load_config
 from kiss_icp.kiss_icp import KissICP
@@ -83,9 +84,9 @@ def compute_loop_icp(
 
 
 # ==========================================
-# 3. GTSAM専用ワーカープロセス (ABI衝突回避)
+# 3. GTSAM専用ワーカープロセス (ファイル経由で安全に受け渡し)
 # ==========================================
-def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, result_queue):
+def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, out_npy_path):
     import gtsam
 
     graph = gtsam.NonlinearFactorGraph()
@@ -94,8 +95,12 @@ def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, result_queue):
     odom_noise = gtsam.noiseModel.Diagonal.Sigmas(
         np.array([0.05, 0.05, 0.05, 0.1, 0.1, 0.1])
     )
-    loop_noise = gtsam.noiseModel.Diagonal.Sigmas(
-        np.array([0.02, 0.02, 0.02, 0.05, 0.05, 0.05])
+    # 外れ値（誤検出ループ）に強いHuberロバストカーネルを適用
+    base_loop_noise = gtsam.noiseModel.Diagonal.Sigmas(
+        np.array([0.05, 0.05, 0.05, 0.1, 0.1, 0.1])
+    )
+    loop_noise = gtsam.noiseModel.Robust.Create(
+        gtsam.noiseModel.mEstimator.Huber.Create(1.0), base_loop_noise
     )
     prior_noise = gtsam.noiseModel.Diagonal.Sigmas(np.ones(6) * 1e-6)
 
@@ -118,12 +123,17 @@ def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, result_queue):
             )
         )
 
-    optimizer = gtsam.LevenbergMarquardtOptimizer(graph, initial_estimate)
+    params = gtsam.LevenbergMarquardtParams()
+    params.setMaxIterations(100)
+    optimizer = gtsam.LevenbergMarquardtOptimizer(
+        graph, initial_estimate, params
+    )
     result = optimizer.optimize()
-    optimized_poses = [
-        result.atPose3(i).matrix() for i in range(len(keyframes_poses))
-    ]
-    result_queue.put(optimized_poses)
+
+    optimized_poses = np.array(
+        [result.atPose3(i).matrix() for i in range(len(keyframes_poses))]
+    )
+    np.save(out_npy_path, optimized_poses)
 
 
 # ==========================================
@@ -188,33 +198,50 @@ def main():
             rel_pose = np.linalg.inv(prev_pose) @ pose
             odom_edges.append((kf_id - 1, kf_id, rel_pose))
 
-        # ループ候補探索（直近15キーフレームは除外）
+        # ループ候補探索（直近15キーフレームは除外し、1キーフレームにつき最も近い1つだけ採用）
+        best_loop = None
+        min_dist = 8.0
         for prev_id in range(0, kf_id - 15):
             prev_kf = keyframes[prev_id]
             prev_pose = prev_kf["pose"]
             dist = np.linalg.norm(pose[:3, 3] - prev_pose[:3, 3])
 
-            if dist < 8.0:
+            if dist < min_dist:
                 success, rel_loop_pose = compute_loop_icp(
                     pts, prev_kf["pts"], pose, prev_pose
                 )
                 if success:
-                    print(
-                        f"Loop detected! Keyframe {kf_id} <-> {prev_id}"
-                        f" (dist={dist:.2f}m)"
-                    )
-                    loop_edges.append((prev_id, kf_id, rel_loop_pose))
+                    min_dist = dist
+                    best_loop = (prev_id, kf_id, rel_loop_pose, dist)
+
+        if best_loop is not None:
+            prev_id, curr_id, rel_loop_pose, dist = best_loop
+            print(
+                f"Loop detected! Keyframe {curr_id} <-> {prev_id}"
+                f" (dist={dist:.2f}m)"
+            )
+            loop_edges.append((prev_id, curr_id, rel_loop_pose))
 
     print(f"Optimizing pose graph with {len(loop_edges)} loop closures...")
+    tmp_npy = "/tmp/gtsam_optimized_poses.npy"
+    if os.path.exists(tmp_npy):
+        os.remove(tmp_npy)
+
     ctx = mp.get_context("spawn")
-    q = ctx.Queue()
     p = ctx.Process(
         target=_gtsam_worker,
-        args=(keyframes_poses, odom_edges, loop_edges, q),
+        args=(keyframes_poses, odom_edges, loop_edges, tmp_npy),
     )
     p.start()
-    optimized_poses = q.get()
     p.join()
+
+    if p.exitcode != 0 or not os.path.exists(tmp_npy):
+        raise RuntimeError(
+            f"GTSAM worker failed with exit code {p.exitcode} (e.g., segfault)."
+        )
+
+    optimized_poses = list(np.load(tmp_npy))
+    print("Pose graph optimization completed!")
 
     # --- 3D地図の生成と保存 (.ply) ---
     global_map = o3d.geometry.PointCloud()
