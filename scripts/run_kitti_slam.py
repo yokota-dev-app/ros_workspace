@@ -1,3 +1,4 @@
+import gc
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ from scipy.spatial.transform import Rotation
 
 
 # ==========================================
-# 1. 軽量バイナリPLY書き出し & ボクセル間引き
+# 1. 軽量バイナリPLY / PCD書き出し & ボクセル間引き
 # ==========================================
 def save_xyzi_ply(filename: str, xyz: np.ndarray, intensity: np.ndarray):
     """x, y, z, intensity (各float32、計16バイト/点) のバイナリPLYを直接書き出す"""
@@ -44,10 +45,47 @@ def save_xyzi_ply(filename: str, xyz: np.ndarray, intensity: np.ndarray):
         vertices.tofile(f)
 
 
+def save_xyzi_pcd(filename: str, xyz: np.ndarray, intensity: np.ndarray):
+    """PCL/ROS 2標準の PointXYZI 形式 (バイナリPCD v0.7) を直接書き出す"""
+    n_points = len(xyz)
+    header = (
+        "# .PCD v0.7 - Point Cloud Data file format\n"
+        "VERSION 0.7\n"
+        "FIELDS x y z intensity\n"
+        "SIZE 4 4 4 4\n"
+        "TYPE F F F F\n"
+        "COUNT 1 1 1 1\n"
+        f"WIDTH {n_points}\n"
+        "HEIGHT 1\n"
+        "VIEWPOINT 0 0 0 1 0 0 0\n"
+        f"POINTS {n_points}\n"
+        "DATA binary\n"
+    )
+
+    dtype = np.dtype([
+        ("x", "<f4"),
+        ("y", "<f4"),
+        ("z", "<f4"),
+        ("intensity", "<f4"),
+    ])
+    vertices = np.empty(n_points, dtype=dtype)
+    vertices["x"] = xyz[:, 0]
+    vertices["y"] = xyz[:, 1]
+    vertices["z"] = xyz[:, 2]
+    vertices["intensity"] = intensity.ravel()
+
+    with open(filename, "wb") as f:
+        f.write(header.encode("ascii"))
+        vertices.tofile(f)
+
+
 def voxel_downsample_xyzi(
     xyz: np.ndarray, intensity: np.ndarray, voxel_size: float = 0.3
 ):
     """座標(x, y, z)と反射強度(intensity)をボクセル単位で同時に平均化する"""
+    if len(xyz) == 0:
+        return xyz.astype(np.float32), intensity.ravel().astype(np.float32)
+
     voxel_indices = np.floor(xyz / voxel_size).astype(np.int64)
     _, inverse_indices, counts = np.unique(
         voxel_indices, axis=0, return_inverse=True, return_counts=True
@@ -67,7 +105,7 @@ def voxel_downsample_xyzi(
 
 
 # ==========================================
-# 2. MCAPファイルからのデータ読み込み関数
+# 2. MCAPファイルからのデータ読み込み関数 (省メモリfloat32保持)
 # ==========================================
 def load_kitti_mcap(bag_dir: str):
     clouds = []
@@ -86,22 +124,22 @@ def load_kitti_mcap(bag_dir: str):
                 -1, step_floats
             )
 
-            xyz = raw_pts[:, :3].astype(np.float64)
+            xyz = raw_pts[:, :3]
 
             if "intensity" in field_names:
                 f_idx = next(
                     f.offset // 4 for f in msg.fields if f.name == "intensity"
                 )
-                intensity = raw_pts[:, f_idx : f_idx + 1].astype(np.float64)
+                intensity = raw_pts[:, f_idx : f_idx + 1]
             elif step_floats >= 4:
-                intensity = raw_pts[:, 3:4].astype(np.float64)
+                intensity = raw_pts[:, 3:4]
             else:
-                intensity = np.zeros((len(xyz), 1), dtype=np.float64)
+                intensity = np.zeros((len(xyz), 1), dtype=np.float32)
 
             valid = np.isfinite(xyz).all(axis=1) & (
                 np.linalg.norm(xyz, axis=1) > 0.5
             )
-            xyzi = np.hstack([xyz[valid], intensity[valid]])
+            xyzi = np.hstack([xyz[valid], intensity[valid]]).astype(np.float32)
             clouds.append(xyzi)
 
         pose_conns = [c for c in reader.connections if c.topic == "/kitti/pose"]
@@ -130,11 +168,15 @@ def compute_loop_icp(
     init_rel_pose = np.linalg.inv(init_target_pose) @ init_source_pose
 
     src_pcd = o3d.geometry.PointCloud()
-    src_pcd.points = o3d.utility.Vector3dVector(source_pts[:, :3])
+    src_pcd.points = o3d.utility.Vector3dVector(
+        source_pts[:, :3].astype(np.float64)
+    )
     src_pcd = src_pcd.voxel_down_sample(voxel_size)
 
     tgt_pcd = o3d.geometry.PointCloud()
-    tgt_pcd.points = o3d.utility.Vector3dVector(target_pts[:, :3])
+    tgt_pcd.points = o3d.utility.Vector3dVector(
+        target_pts[:, :3].astype(np.float64)
+    )
     tgt_pcd = tgt_pcd.voxel_down_sample(voxel_size)
     tgt_pcd.estimate_normals(
         o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30)
@@ -148,7 +190,7 @@ def compute_loop_icp(
         estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
     )
 
-    if reg.fitness > 0.65:
+    if reg.fitness > 0.85:
         return True, reg.transformation
     return False, None
 
@@ -209,7 +251,7 @@ def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, out_npy_path):
 # 5. メインSLAMパイプライン
 # ==========================================
 def main():
-    bag_path = "kitti_00_100frames_bag/"
+    bag_path = "kitti_00_all_bag/"
     clouds, gt_poses = load_kitti_mcap(bag_path)
 
     # --- フロントエンド: KISS-ICP ---
@@ -226,9 +268,9 @@ def main():
 
     print("Running KISS-ICP Odometry...")
     for i, xyzi in enumerate(clouds):
-        xyz = xyzi[:, :3]  # KISS-ICPには3列(x, y, z)のみ渡す
-        timestamps = np.zeros(len(xyz))
-        odometry.register_frame(xyz, timestamps)
+        xyz_f64 = xyzi[:, :3].astype(np.float64)
+        timestamps = np.zeros(len(xyz_f64))
+        odometry.register_frame(xyz_f64, timestamps)
         curr_pose = (
             odometry.poses[-1].copy()
             if hasattr(odometry, "poses")
@@ -236,22 +278,32 @@ def main():
         )
         odom_poses.append(curr_pose)
 
+        is_kf = False
         if len(keyframes) == 0:
-            keyframes.append(
-                {"id": 0, "frame": i, "pose": curr_pose, "pts": xyzi}
-            )
+            is_kf = True
         else:
             last_kf_pose = keyframes[-1]["pose"]
             dist = np.linalg.norm(curr_pose[:3, 3] - last_kf_pose[:3, 3])
             if dist >= keyframe_dist_thresh:
-                keyframes.append({
-                    "id": len(keyframes),
-                    "frame": i,
-                    "pose": curr_pose,
-                    "pts": xyzi,
-                })
+                is_kf = True
 
-    print(f"Extracted {len(keyframes)} keyframes.")
+        if is_kf:
+            # メモリ節約のためキーフレーム登録時に0.2mボクセルで事前間引き
+            ds_xyz, ds_int = voxel_downsample_xyzi(
+                xyzi[:, :3], xyzi[:, 3], voxel_size=0.2
+            )
+            ds_xyzi = np.hstack([ds_xyz, ds_int[:, None]])
+            keyframes.append({
+                "id": len(keyframes),
+                "frame": i,
+                "pose": curr_pose,
+                "pts": ds_xyzi,
+            })
+
+    # 全フレームの生点群メモリを即座に解放
+    del clouds
+    gc.collect()
+    print(f"Extracted {len(keyframes)} keyframes (pre-downsampled for low RAM).")
 
     # --- バックエンド: エッジ抽出 & GTSAMプロセスでの最適化 ---
     keyframes_poses = [kf["pose"] for kf in keyframes]
@@ -312,33 +364,50 @@ def main():
     optimized_poses = list(np.load(tmp_npy))
     print("Pose graph optimization completed!")
 
-    # --- 3D地図の生成と保存 (x, y, z, intensity 4列バイナリPLY) ---
-    all_xyz = []
-    all_intensity = []
+    # --- 3D地図の生成と保存 (チャンク分割マージでOOMを完全防止) ---
+    print("Merging and downsampling 3D map in chunks...")
+    chunk_size = 200
+    chunk_xyz_list = []
+    chunk_int_list = []
 
-    for kf, opt_pose in zip(keyframes, optimized_poses):
-        xyzi = kf["pts"]
-        xyz = xyzi[:, :3]
-        intensity = xyzi[:, 3:4]
+    for start_idx in range(0, len(keyframes), chunk_size):
+        end_idx = min(start_idx + chunk_size, len(keyframes))
+        sub_xyz = []
+        sub_int = []
 
-        R = opt_pose[:3, :3]
-        t = opt_pose[:3, 3]
-        xyz_transformed = (xyz @ R.T) + t
+        for kf, opt_pose in zip(
+            keyframes[start_idx:end_idx], optimized_poses[start_idx:end_idx]
+        ):
+            xyzi = kf["pts"]
+            xyz = xyzi[:, :3]
+            intensity = xyzi[:, 3]
 
-        all_xyz.append(xyz_transformed)
-        all_intensity.append(intensity)
+            R = opt_pose[:3, :3].astype(np.float32)
+            t = opt_pose[:3, 3].astype(np.float32)
+            xyz_transformed = (xyz @ R.T) + t
 
-    merged_xyz = np.vstack(all_xyz).astype(np.float32)
-    merged_intensity = np.vstack(all_intensity).astype(np.float32)
+            sub_xyz.append(xyz_transformed)
+            sub_int.append(intensity)
+
+        c_xyz, c_int = voxel_downsample_xyzi(
+            np.vstack(sub_xyz), np.concatenate(sub_int), voxel_size=0.3
+        )
+        chunk_xyz_list.append(c_xyz)
+        chunk_int_list.append(c_int)
+        del sub_xyz, sub_int
+        gc.collect()
 
     ds_xyz, ds_intensity = voxel_downsample_xyzi(
-        merged_xyz, merged_intensity, voxel_size=0.3
+        np.vstack(chunk_xyz_list),
+        np.concatenate(chunk_int_list),
+        voxel_size=0.3,
     )
 
-    save_xyzi_ply("map_optimized.ply", ds_xyz, ds_intensity)
+    # save_xyzi_ply("map_optimized.ply", ds_xyz, ds_intensity)
+    save_xyzi_pcd("map_optimized.pcd", ds_xyz, ds_intensity)
     print(
-        f"Saved lightweight 3D map ({len(ds_xyz)} points, 4 properties) to"
-        " 'map_optimized.ply'"
+        f"Saved lightweight 3D maps ({len(ds_xyz)} points, XYZI) to"
+        " 'map_optimized.ply' and 'map_optimized.pcd'"
     )
 
     # --- 軌跡の可視化 (XY平面) ---
@@ -358,7 +427,7 @@ def main():
     )
 
     if len(gt_poses) > 0:
-        T_align = odom_poses @ np.linalg.inv(gt_poses)
+        T_align = odom_poses[0] @ np.linalg.inv(gt_poses[0])
         gt_aligned = [T_align @ p for p in gt_poses]
         gt_xy = np.array([p[:2, 3] for p in gt_aligned])
         plt.plot(
