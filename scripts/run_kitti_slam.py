@@ -105,7 +105,7 @@ def voxel_downsample_xyzi(
 
 
 # ==========================================
-# 2. MCAPファイルからのデータ読み込み関数 (省メモリfloat32保持)
+# 2. MCAPファイルからのデータ読み込み関数
 # ==========================================
 def load_kitti_mcap(bag_dir: str):
     clouds = []
@@ -160,11 +160,35 @@ def load_kitti_mcap(bag_dir: str):
 
 
 # ==========================================
-# 3. ICPによるループ相対姿勢の精密計算
+# 3. サブマップ構築 & 2段階精密ICP (誤検出フィルタ付き)
 # ==========================================
-def compute_loop_icp(
-    source_pts, target_pts, init_source_pose, init_target_pose, voxel_size=0.5
+def build_local_submap(keyframes, center_idx: int, window: int = 5):
+    """center_idx の前後 window フレームを center_idx 座標系に統合した密なサブマップを生成"""
+    center_pose_inv = np.linalg.inv(keyframes[center_idx]["pose"])
+    start_idx = max(0, center_idx - window)
+    end_idx = min(len(keyframes), center_idx + window + 1)
+
+    sub_points = []
+    for idx in range(start_idx, end_idx):
+        rel_T = center_pose_inv @ keyframes[idx]["pose"]
+        pts = keyframes[idx]["pts"][:, :3].astype(np.float64)
+        pts_tf = (pts @ rel_T[:3, :3].T) + rel_T[:3, 3]
+        sub_points.append(pts_tf)
+
+    return np.vstack(sub_points)
+
+
+def compute_submap_loop_icp(
+    source_pts,
+    target_submap_pts,
+    init_source_pose,
+    init_target_pose,
+    voxel_size=0.4,
 ):
+    """
+    Scan-to-Submap の2段階 Point-to-Plane ICP。
+    厳格な fitness / inlier_rmse / 姿勢変化量チェックにより誤マッチングを排除する。
+    """
     init_rel_pose = np.linalg.inv(init_target_pose) @ init_source_pose
 
     src_pcd = o3d.geometry.PointCloud()
@@ -174,29 +198,58 @@ def compute_loop_icp(
     src_pcd = src_pcd.voxel_down_sample(voxel_size)
 
     tgt_pcd = o3d.geometry.PointCloud()
-    tgt_pcd.points = o3d.utility.Vector3dVector(
-        target_pts[:, :3].astype(np.float64)
-    )
+    tgt_pcd.points = o3d.utility.Vector3dVector(target_submap_pts)
     tgt_pcd = tgt_pcd.voxel_down_sample(voxel_size)
     tgt_pcd.estimate_normals(
-        o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30)
+        o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2.5, max_nn=30)
     )
 
-    reg = o3d.pipelines.registration.registration_icp(
+    # 第1段階: 粗い探索距離 (1.5m) で大まかに収束
+    reg_coarse = o3d.pipelines.registration.registration_icp(
         src_pcd,
         tgt_pcd,
         max_correspondence_distance=1.5,
         init=init_rel_pose,
         estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
+        criteria=o3d.pipelines.registration.ICPConvergenceCriteria(
+            max_iteration=30
+        ),
     )
 
-    if reg.fitness > 0.85:
-        return True, reg.transformation
-    return False, None
+    # 第2段階: 狭い探索距離 (0.6m) で壁・路面を精密合わせ込み
+    reg_fine = o3d.pipelines.registration.registration_icp(
+        src_pcd,
+        tgt_pcd,
+        max_correspondence_distance=0.6,
+        init=reg_coarse.transformation,
+        estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
+        criteria=o3d.pipelines.registration.ICPConvergenceCriteria(
+            max_iteration=50
+        ),
+    )
+
+    # 幾何学的整合性チェック: 初期オドメトリ相対姿勢から極端に飛びすぎていないか確認
+    delta_T = np.linalg.inv(init_rel_pose) @ reg_fine.transformation
+    delta_trans = np.linalg.norm(delta_T[:3, 3])
+    delta_rot_deg = np.degrees(
+        np.linalg.norm(Rotation.from_matrix(delta_T[:3, :3]).as_rotvec())
+    )
+
+    # 厳格な採用基準 (重なり率 >= 0.78, RMSE <= 0.32m, 補正量の上限チェック)
+    is_valid = (
+        reg_fine.fitness >= 0.78
+        and reg_fine.inlier_rmse <= 0.32
+        and delta_trans < 6.0
+        and delta_rot_deg < 25.0
+    )
+
+    if is_valid:
+        return True, reg_fine.transformation, reg_fine.fitness, reg_fine.inlier_rmse
+    return False, None, reg_fine.fitness, reg_fine.inlier_rmse
 
 
 # ==========================================
-# 4. GTSAM専用ワーカープロセス
+# 4. GTSAM専用ワーカープロセス (局所形状重視 + Cauchyロバストカーネル)
 # ==========================================
 def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, out_npy_path):
     import gtsam
@@ -204,14 +257,16 @@ def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, out_npy_path):
     graph = gtsam.NonlinearFactorGraph()
     initial_estimate = gtsam.Values()
 
+    # KISS-ICPの局所オドメトリは高精度なためノイズを小さく設定（道路の局所的な歪みを防止）
     odom_noise = gtsam.noiseModel.Diagonal.Sigmas(
-        np.array([0.05, 0.05, 0.05, 0.1, 0.1, 0.1])
+        np.array([0.01, 0.01, 0.01, 0.03, 0.03, 0.03])
     )
+    # ループエッジはオドメトリよりやや緩めの重み＋外れ値耐性の高いCauchyカーネルを適用
     base_loop_noise = gtsam.noiseModel.Diagonal.Sigmas(
-        np.array([0.05, 0.05, 0.05, 0.1, 0.1, 0.1])
+        np.array([0.03, 0.03, 0.03, 0.10, 0.10, 0.10])
     )
     loop_noise = gtsam.noiseModel.Robust.Create(
-        gtsam.noiseModel.mEstimator.Huber.Create(1.0), base_loop_noise
+        gtsam.noiseModel.mEstimator.Cauchy.Create(0.5), base_loop_noise
     )
     prior_noise = gtsam.noiseModel.Diagonal.Sigmas(np.ones(6) * 1e-6)
 
@@ -235,7 +290,7 @@ def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, out_npy_path):
         )
 
     params = gtsam.LevenbergMarquardtParams()
-    params.setMaxIterations(100)
+    params.setMaxIterations(150)
     optimizer = gtsam.LevenbergMarquardtOptimizer(
         graph, initial_estimate, params
     )
@@ -288,7 +343,6 @@ def main():
                 is_kf = True
 
         if is_kf:
-            # メモリ節約のためキーフレーム登録時に0.2mボクセルで事前間引き
             ds_xyz, ds_int = voxel_downsample_xyzi(
                 xyzi[:, :3], xyzi[:, 3], voxel_size=0.2
             )
@@ -300,15 +354,15 @@ def main():
                 "pts": ds_xyzi,
             })
 
-    # 全フレームの生点群メモリを即座に解放
     del clouds
     gc.collect()
-    print(f"Extracted {len(keyframes)} keyframes (pre-downsampled for low RAM).")
+    print(f"Extracted {len(keyframes)} keyframes.")
 
-    # --- バックエンド: エッジ抽出 & GTSAMプロセスでの最適化 ---
+    # --- バックエンド: サブマップICP + 時間的連続性フィルタ ---
     keyframes_poses = [kf["pose"] for kf in keyframes]
     odom_edges = []
-    loop_edges = []
+    raw_loop_candidates = []  # (prev_id, curr_id, rel_pose, dist, fitness, rmse)
+    submap_cache = {}
 
     for kf in keyframes:
         kf_id = kf["id"]
@@ -320,30 +374,53 @@ def main():
             rel_pose = np.linalg.inv(prev_pose) @ pose
             odom_edges.append((kf_id - 1, kf_id, rel_pose))
 
-        best_loop = None
-        min_dist = 8.0
-        for prev_id in range(0, kf_id - 15):
-            prev_kf = keyframes[prev_id]
-            prev_pose = prev_kf["pose"]
+        # 近接する過去キーフレームから最も近い候補を探索
+        best_cand = None
+        min_dist = 10.0
+        for prev_id in range(0, kf_id - 20):
+            prev_pose = keyframes[prev_id]["pose"]
             dist = np.linalg.norm(pose[:3, 3] - prev_pose[:3, 3])
-
             if dist < min_dist:
-                success, rel_loop_pose = compute_loop_icp(
-                    xyzi, prev_kf["pts"], pose, prev_pose
-                )
-                if success:
-                    min_dist = dist
-                    best_loop = (prev_id, kf_id, rel_loop_pose, dist)
+                min_dist = dist
+                best_cand = (prev_id, dist)
 
-        if best_loop is not None:
-            prev_id, curr_id, rel_loop_pose, dist = best_loop
+        if best_cand is not None:
+            prev_id, dist = best_cand
+            if prev_id not in submap_cache:
+                submap_cache[prev_id] = build_local_submap(
+                    keyframes, prev_id, window=5
+                )
+
+            success, rel_loop_pose, fitness, rmse = compute_submap_loop_icp(
+                xyzi, submap_cache[prev_id], pose, keyframes[prev_id]["pose"]
+            )
+            if success:
+                raw_loop_candidates.append(
+                    (prev_id, kf_id, rel_loop_pose, dist, fitness, rmse)
+                )
+
+    # 時間的連続性フィルタ: 前後3キーフレーム以内に同様のループ検出があるものだけを採用（単発の誤検出を除去）
+    loop_edges = []
+    valid_curr_ids = {c[1] for c in raw_loop_candidates}
+    for prev_id, curr_id, rel_loop_pose, dist, fitness, rmse in raw_loop_candidates:
+        has_neighbor = any(
+            (curr_id + offset) in valid_curr_ids
+            for offset in (-3, -2, -1, 1, 2, 3)
+        )
+        if has_neighbor:
             print(
-                f"Loop detected! Keyframe {curr_id} <-> {prev_id}"
-                f" (dist={dist:.2f}m)"
+                f"Verified Loop: KF {curr_id} <-> {prev_id} "
+                f"(dist={dist:.2f}m, fitness={fitness:.3f}, rmse={rmse:.3f}m)"
             )
             loop_edges.append((prev_id, curr_id, rel_loop_pose))
 
-    print(f"Optimizing pose graph with {len(loop_edges)} loop closures...")
+    submap_cache.clear()
+    gc.collect()
+
+    print(
+        f"Optimizing pose graph with {len(loop_edges)} verified loop closures"
+        f" (filtered from {len(raw_loop_candidates)} candidates)..."
+    )
     tmp_npy = "/tmp/gtsam_optimized_poses.npy"
     if os.path.exists(tmp_npy):
         os.remove(tmp_npy)
@@ -364,7 +441,7 @@ def main():
     optimized_poses = list(np.load(tmp_npy))
     print("Pose graph optimization completed!")
 
-    # --- 3D地図の生成と保存 (チャンク分割マージでOOMを完全防止) ---
+    # --- 3D地図の生成と保存 (チャンク分割マージ) ---
     print("Merging and downsampling 3D map in chunks...")
     chunk_size = 200
     chunk_xyz_list = []
@@ -406,7 +483,7 @@ def main():
     # save_xyzi_ply("map_optimized.ply", ds_xyz, ds_intensity)
     save_xyzi_pcd("map_optimized.pcd", ds_xyz, ds_intensity)
     print(
-        f"Saved lightweight 3D maps ({len(ds_xyz)} points, XYZI) to"
+        f"Saved high-precision 3D maps ({len(ds_xyz)} points, XYZI) to"
         " 'map_optimized.ply' and 'map_optimized.pcd'"
     )
 
@@ -423,7 +500,7 @@ def main():
         opt_xy[:, 1],
         "-o",
         markersize=3,
-        label="Optimized SLAM (GTSAM)",
+        label="Optimized SLAM (Submap + GTSAM)",
     )
 
     if len(gt_poses) > 0:
@@ -436,7 +513,7 @@ def main():
 
     plt.xlabel("X [m]")
     plt.ylabel("Y [m]")
-    plt.title("KITTI LiDAR SLAM Trajectory")
+    plt.title("KITTI LiDAR SLAM Trajectory (Refined)")
     plt.legend()
     plt.axis("equal")
     plt.grid(True)
