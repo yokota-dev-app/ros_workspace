@@ -4,5 +4,11 @@ install/
 log/
 *.png
 *.ply
+*.pcd
 *.mcap
 *.db
+metadata.yaml
+
+*.pgw
+*.xml
+*.png

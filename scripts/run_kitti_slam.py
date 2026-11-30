@@ -433,7 +433,7 @@ def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, out_npy_path):
 # 6. メインSLAMパイプライン
 # ==========================================
 def main():
-    bag_path = "kitti_00_all_bag/"
+    bag_path = "kitti_00_100frames_bag/"
     clouds, gt_poses = load_kitti_mcap(bag_path)
 
     # --- フロントエンド: KISS-ICP ---
@@ -450,7 +450,7 @@ def main():
 
     odom_poses = []
     keyframes = []
-    keyframe_dist_thresh = 2.0
+    keyframe_dist_thresh = 0.5
 
     print("Running KISS-ICP Odometry & Building Scan Context...")
     for i, xyzi in enumerate(clouds):
@@ -477,15 +477,26 @@ def main():
             # Scan Context は元の高密度スキャンから記述子を生成
             sc_manager.add_keyframe(xyzi)
 
+            # 1. 全体地図用 (0.2m)
             ds_xyz, ds_int = voxel_downsample_xyzi(
                 xyzi[:, :3], xyzi[:, 3], voxel_size=0.2
             )
             ds_xyzi = np.hstack([ds_xyz, ds_int[:, None]])
+
+            # 2. 路面付近点群用 (KITTI Velodyne高さは約1.73mなので、z=-1.73m前後を抽出して1cm間引き)
+            ground_mask = (xyzi[:, 2] >= -2.2) & (xyzi[:, 2] <= -1.2)
+            g_raw = xyzi[ground_mask]
+            g_xyz, g_int = voxel_downsample_xyzi(
+                g_raw[:, :3], g_raw[:, 3], voxel_size=0.01
+            )
+            g_xyzi = np.hstack([g_xyz, g_int[:, None]])
+
             keyframes.append({
                 "id": len(keyframes),
                 "frame": i,
                 "pose": curr_pose,
                 "pts": ds_xyzi,
+                "ground_pts": g_xyzi,
             })
 
     del clouds
@@ -630,12 +641,58 @@ def main():
         voxel_size=0.3,
     )
 
-    save_xyzi_ply("map_optimized.ply", ds_xyz, ds_intensity)
+    # save_xyzi_ply("map_optimized.ply", ds_xyz, ds_intensity)
     save_xyzi_pcd("map_optimized.pcd", ds_xyz, ds_intensity)
     print(
-        f"Saved high-precision 3D maps ({len(ds_xyz)} points, XYZI) to"
-        " 'map_optimized.ply' and 'map_optimized.pcd'"
+        f"Saved high-precision 3D maps ({len(ds_xyz)} points, XYZI) "
     )
+
+    # --- 路面付近 3D地図の生成と保存 (分解能 1cm) ---
+    print("Merging and downsampling 1cm ground point cloud map...")
+    g_chunk_size = 50
+    g_chunk_xyz_list = []
+    g_chunk_int_list = []
+
+    for start_idx in range(0, len(keyframes), g_chunk_size):
+        end_idx = min(start_idx + g_chunk_size, len(keyframes))
+        sub_xyz = []
+        sub_int = []
+
+        for kf, opt_pose in zip(
+            keyframes[start_idx:end_idx], optimized_poses[start_idx:end_idx]
+        ):
+            g_xyzi = kf["ground_pts"]
+            if len(g_xyzi) == 0:
+                continue
+            xyz = g_xyzi[:, :3]
+            intensity = g_xyzi[:, 3]
+
+            R = opt_pose[:3, :3].astype(np.float32)
+            t = opt_pose[:3, 3].astype(np.float32)
+            xyz_transformed = (xyz @ R.T) + t
+
+            sub_xyz.append(xyz_transformed)
+            sub_int.append(intensity)
+
+        if len(sub_xyz) > 0:
+            c_xyz, c_int = voxel_downsample_xyzi(
+                np.vstack(sub_xyz), np.concatenate(sub_int), voxel_size=0.01
+            )
+            g_chunk_xyz_list.append(c_xyz)
+            g_chunk_int_list.append(c_int)
+        del sub_xyz, sub_int
+        gc.collect()
+
+    if len(g_chunk_xyz_list) > 0:
+        ground_xyz, ground_intensity = voxel_downsample_xyzi(
+            np.vstack(g_chunk_xyz_list),
+            np.concatenate(g_chunk_int_list),
+            voxel_size=0.01,
+        )
+        save_xyzi_pcd("ground_points.pcd", ground_xyz, ground_intensity)
+        print(
+            f"Saved 1cm ground 3D map ({len(ground_xyz)} points, XYZI) to 'ground_points.pcd'"
+        )
 
     # --- 軌跡の可視化 (XY平面) ---
     odom_xy = np.array([p[:2, 3] for p in odom_poses])
@@ -654,8 +711,18 @@ def main():
     )
 
     if len(gt_poses) > 0:
-        T_align = odom_poses[0] @ np.linalg.inv(gt_poses[0])
-        gt_aligned = [T_align @ p for p in gt_poses]
+        # KITTI Camera (X: right, Y: down, Z: forward) -> ROS/Velodyne (X: forward, Y: left, Z: up)
+        T_cam_to_ros = np.array([
+            [0.0,  0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0,  0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        T_ros_to_cam = np.linalg.inv(T_cam_to_ros)
+        gt_poses_ros = [T_cam_to_ros @ p @ T_ros_to_cam for p in gt_poses]
+
+        T_align = odom_poses[0] @ np.linalg.inv(gt_poses_ros[0])
+        gt_aligned = [T_align @ p for p in gt_poses_ros]
         gt_xy = np.array([p[:2, 3] for p in gt_aligned])
         plt.plot(
             gt_xy[:, 0], gt_xy[:, 1], ":", label="Ground Truth (/kitti/pose)"
