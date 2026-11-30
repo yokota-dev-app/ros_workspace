@@ -70,8 +70,12 @@ def generate_tiled_maps(
     tile_pixels: int = 1200,
     prefix: str = "ground_map",
     skip_empty_tiles: bool = True,
+    contrast: float = 1.25,
 ):
     out_dir.mkdir(parents=True, exist_ok=True)
+    if contrast <= 0:
+        raise ValueError("contrast must be greater than 0")
+
     print(f"Loading point cloud from: {pcd_path} ...")
     xyz, intensity = load_xyzi_pcd(pcd_path)
     print(f"Loaded {len(xyz)} points.")
@@ -88,6 +92,7 @@ def generate_tiled_maps(
     if hi <= lo:
         hi = lo + 1e-6
     print(f"Intensity normalization range (2%-98%): [{lo:.4f}, {hi:.4f}]")
+    print(f"Contrast factor: {contrast:.2f}")
 
     # タイル基準原点を tile_meter の倍数にスナップして座標系を綺麗に揃える
     min_x, max_x = float(np.min(xyz[:, 0])), float(np.max(xyz[:, 0]))
@@ -146,6 +151,7 @@ def generate_tiled_maps(
             mean_i[valid_px] = (sum_grid[valid_px] / cnt_grid[valid_px]).astype(np.float32)
 
             norm = np.clip((mean_i - lo) / (hi - lo), 0.0, 1.0)
+            norm = np.clip((norm - 0.5) * contrast + 0.5, 0.0, 1.0)
             gray_u8 = np.round(norm * 255.0).astype(np.uint8)
 
             # 透過付きグレースケール (BGRA: B=G=R=gray_u8, A=255 where valid else 0)
@@ -197,6 +203,12 @@ def main():
         default="ground_map",
         help="Filename prefix for output tiles",
     )
+    parser.add_argument(
+        "--contrast",
+        type=float,
+        default=1.5,
+        help="Contrast factor around mid-gray (default: 1.25; use 1.0 for unchanged contrast)",
+    )
     args = parser.parse_args()
 
     generate_tiled_maps(
@@ -205,6 +217,7 @@ def main():
         pixel_size=args.pixel_size,
         tile_pixels=args.tile_pixels,
         prefix=args.prefix,
+        contrast=args.contrast,
     )
 
 

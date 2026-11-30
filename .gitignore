@@ -12,3 +12,4 @@ metadata.yaml
 *.pgw
 *.xml
 *.png
+*.pyc

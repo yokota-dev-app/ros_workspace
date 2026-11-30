@@ -1,7 +1,9 @@
 import gc
 import multiprocessing as mp
 import os
+from dataclasses import dataclass
 from pathlib import Path
+
 from kiss_icp.config import load_config
 from kiss_icp.kiss_icp import KissICP
 import matplotlib.pyplot as plt
@@ -9,6 +11,44 @@ import numpy as np
 import open3d as o3d
 from rosbags.highlevel import AnyReader
 from scipy.spatial.transform import Rotation
+
+
+@dataclass(frozen=True)
+class SlamConfig:
+    bag_path: Path = Path("kitti_00_all_bag/")
+    keyframe_distance_threshold: float = 0.5
+    scan_context_exclude_recent: int = 30
+    scan_context_top_k: int = 5
+    scan_context_distance_threshold: float = 0.35
+    max_loop_odom_distance: float = 40.0
+    submap_window: int = 5
+    loop_neighbor_window: int = 3
+    map_chunk_size: int = 200
+    ground_map_chunk_size: int = 50
+    map_voxel_size: float = 0.3
+    ground_map_voxel_size: float = 0.05
+
+
+@dataclass
+class Keyframe:
+    id: int
+    frame: int
+    pose: np.ndarray
+    pts: np.ndarray
+    ground_pts: np.ndarray
+
+
+@dataclass
+class LoopCandidate:
+    previous_id: int
+    current_id: int
+    relative_pose: np.ndarray
+    scan_context_distance: float
+    fitness: float
+    rmse: float
+
+
+OdomEdge = tuple[int, int, np.ndarray]
 
 
 # ==========================================
@@ -226,7 +266,7 @@ def load_kitti_mcap(bag_dir: str):
         vel_conns = [
             c for c in reader.connections if c.topic == "/velodyne_points"
         ]
-        for conn, timestamp, rawdata in reader.messages(connections=vel_conns):
+        for conn, _, rawdata in reader.messages(connections=vel_conns):
             msg = reader.deserialize(rawdata, conn.msgtype)
             field_names = [f.name for f in msg.fields]
             step_floats = msg.point_step // 4
@@ -253,7 +293,7 @@ def load_kitti_mcap(bag_dir: str):
             clouds.append(xyzi)
 
         pose_conns = [c for c in reader.connections if c.topic == "/kitti/pose"]
-        for conn, timestamp, rawdata in reader.messages(connections=pose_conns):
+        for conn, _, rawdata in reader.messages(connections=pose_conns):
             msg = reader.deserialize(rawdata, conn.msgtype)
             p = msg.pose.position
             q = msg.pose.orientation
@@ -272,15 +312,17 @@ def load_kitti_mcap(bag_dir: str):
 # ==========================================
 # 4. サブマップ構築 & 2段階精密ICP (Scan Context初期Yaw対応)
 # ==========================================
-def build_local_submap(keyframes, center_idx: int, window: int = 5):
-    center_pose_inv = np.linalg.inv(keyframes[center_idx]["pose"])
+def build_local_submap(
+    keyframes: list[Keyframe], center_idx: int, window: int = 5
+) -> np.ndarray:
+    center_pose_inv = np.linalg.inv(keyframes[center_idx].pose)
     start_idx = max(0, center_idx - window)
     end_idx = min(len(keyframes), center_idx + window + 1)
 
     sub_points = []
     for idx in range(start_idx, end_idx):
-        rel_T = center_pose_inv @ keyframes[idx]["pose"]
-        pts = keyframes[idx]["pts"][:, :3].astype(np.float64)
+        rel_T = center_pose_inv @ keyframes[idx].pose
+        pts = keyframes[idx].pts[:, :3].astype(np.float64)
         pts_tf = (pts @ rel_T[:3, :3].T) + rel_T[:3, 3]
         sub_points.append(pts_tf)
 
@@ -349,7 +391,12 @@ def compute_submap_loop_icp(
 # ==========================================
 # 5. GTSAM専用ワーカープロセス
 # ==========================================
-def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, out_npy_path):
+def _gtsam_worker(
+    keyframes_poses: list[np.ndarray],
+    odom_edges: list[OdomEdge],
+    loop_edges: list[OdomEdge],
+    out_npy_path: str,
+) -> None:
     import gtsam
 
     graph = gtsam.NonlinearFactorGraph()
@@ -399,27 +446,24 @@ def _gtsam_worker(keyframes_poses, odom_edges, loop_edges, out_npy_path):
 
 
 # ==========================================
-# 6. メインSLAMパイプライン
+# 6. SLAMパイプライン
 # ==========================================
-def main():
-    bag_path = "kitti_00_100frames_bag/"
-    clouds, gt_poses = load_kitti_mcap(bag_path)
-
-    # --- フロントエンド: KISS-ICP ---
-    config = load_config(None)
-    config.data.max_range = 100.0
-    config.data.min_range = 2.0
-    config.data.deskew = False
-    config.mapping.voxel_size = 1.0
-    odometry = KissICP(config=config)
+def run_odometry_and_build_keyframes(
+    clouds: list[np.ndarray], pipeline_config: SlamConfig
+) -> tuple[list[np.ndarray], list[Keyframe], ScanContextManager]:
+    kiss_config = load_config(None)
+    kiss_config.data.max_range = 100.0
+    kiss_config.data.min_range = 2.0
+    kiss_config.data.deskew = False
+    kiss_config.mapping.voxel_size = 1.0
+    odometry = KissICP(config=kiss_config)
 
     sc_manager = ScanContextManager(
         num_rings=20, num_sectors=60, max_radius=80.0, lidar_height=1.73
     )
 
-    odom_poses = []
-    keyframes = []
-    keyframe_dist_thresh = 0.5
+    odom_poses: list[np.ndarray] = []
+    keyframes: list[Keyframe] = []
 
     print("Running KISS-ICP Odometry & Building Scan Context...")
     for i, xyzi in enumerate(clouds):
@@ -437,9 +481,9 @@ def main():
         if len(keyframes) == 0:
             is_kf = True
         else:
-            last_kf_pose = keyframes[-1]["pose"]
+            last_kf_pose = keyframes[-1].pose
             dist = np.linalg.norm(curr_pose[:3, 3] - last_kf_pose[:3, 3])
-            if dist >= keyframe_dist_thresh:
+            if dist >= pipeline_config.keyframe_distance_threshold:
                 is_kf = True
 
         if is_kf:
@@ -453,60 +497,69 @@ def main():
             ds_xyzi = np.hstack([ds_xyz, ds_int[:, None]])
 
             # 2. 路面付近点群用 (KITTI Velodyne高さは約1.73mなので、z=-1.73m前後を抽出して1cm間引き)
-            VELODYNE_HEIGHT = 1.73
+            velodyne_height = 1.73
             ground_offset = 0.3  # 地面からのオフセット
-            ground_mask = (xyzi[:, 2] >= -VELODYNE_HEIGHT - ground_offset) & (xyzi[:, 2] <= -VELODYNE_HEIGHT + ground_offset)
+            ground_mask = (xyzi[:, 2] >= -velodyne_height - ground_offset) & (
+                xyzi[:, 2] <= -velodyne_height + ground_offset
+            )
             g_raw = xyzi[ground_mask]
             g_xyz, g_int = voxel_downsample_xyzi(
                 g_raw[:, :3], g_raw[:, 3], voxel_size=0.01
             )
             g_xyzi = np.hstack([g_xyz, g_int[:, None]])
 
-            keyframes.append({
-                "id": len(keyframes),
-                "frame": i,
-                "pose": curr_pose,
-                "pts": ds_xyzi,
-                "ground_pts": g_xyzi,
-            })
+            keyframes.append(
+                Keyframe(
+                    id=len(keyframes),
+                    frame=i,
+                    pose=curr_pose,
+                    pts=ds_xyzi,
+                    ground_pts=g_xyzi,
+                )
+            )
 
-    del clouds
-    gc.collect()
     print(f"Extracted {len(keyframes)} keyframes with Scan Context descriptors.")
+    return odom_poses, keyframes, sc_manager
 
-    # --- バックエンド: Scan Context 大域検索 + サブマップICP ---
-    keyframes_poses = [kf["pose"] for kf in keyframes]
-    odom_edges = []
-    raw_loop_candidates = []  # (prev_id, curr_id, rel_pose, sc_dist, fitness, rmse)
+
+def detect_loop_candidates(
+    keyframes: list[Keyframe],
+    scan_context: ScanContextManager,
+    config: SlamConfig,
+) -> tuple[list[OdomEdge], list[LoopCandidate]]:
+    odom_edges: list[OdomEdge] = []
+    loop_candidates: list[LoopCandidate] = []
     submap_cache = {}
 
     for kf in keyframes:
-        kf_id = kf["id"]
-        pose = kf["pose"]
-        xyzi = kf["pts"]
+        kf_id = kf.id
+        pose = kf.pose
 
         if kf_id > 0:
-            prev_pose = keyframes[kf_id - 1]["pose"]
+            prev_pose = keyframes[kf_id - 1].pose
             rel_pose = np.linalg.inv(prev_pose) @ pose
             odom_edges.append((kf_id - 1, kf_id, rel_pose))
 
         # 距離制限なしで Scan Context により大域的にループ候補を検索
-        sc_match = sc_manager.detect_loop(
-            curr_idx=kf_id, exclude_recent=30, top_k=5, sc_dist_thresh=0.35
+        sc_match = scan_context.detect_loop(
+            curr_idx=kf_id,
+            exclude_recent=config.scan_context_exclude_recent,
+            top_k=config.scan_context_top_k,
+            sc_dist_thresh=config.scan_context_distance_threshold,
         )
 
         if sc_match is not None:
             prev_id, sc_dist, init_yaw = sc_match
-            prev_pose = keyframes[prev_id]["pose"]
+            prev_pose = keyframes[prev_id].pose
 
             # あまりにも遠すぎる誤マッチ(例: 40m以上の累積ドリフト超過)のみ安全フィルタで除外
             odom_dist = np.linalg.norm(pose[:3, 3] - prev_pose[:3, 3])
-            if odom_dist > 40.0:
+            if odom_dist > config.max_loop_odom_distance:
                 continue
 
             if prev_id not in submap_cache:
                 submap_cache[prev_id] = build_local_submap(
-                    keyframes, prev_id, window=5
+                    keyframes, prev_id, window=config.submap_window
                 )
 
             # Scan Context が推定した初期Yaw回転角を反映した初期相対姿勢を構築
@@ -517,41 +570,62 @@ def main():
             ).as_matrix()
 
             success, rel_loop_pose, fitness, rmse = compute_submap_loop_icp(
-                xyzi, submap_cache[prev_id], init_rel_pose
+                kf.pts, submap_cache[prev_id], init_rel_pose
             )
             if success:
-                raw_loop_candidates.append(
-                    (prev_id, kf_id, rel_loop_pose, sc_dist, fitness, rmse)
+                loop_candidates.append(
+                    LoopCandidate(
+                        previous_id=prev_id,
+                        current_id=kf_id,
+                        relative_pose=rel_loop_pose,
+                        scan_context_distance=sc_dist,
+                        fitness=fitness,
+                        rmse=rmse,
+                    )
                 )
-
-    # 時間的連続性フィルタ: 前後3キーフレーム以内に同様のループ検出があるペアのみ確定
-    loop_edges = []
-    valid_curr_ids = {c[1] for c in raw_loop_candidates}
-    for (
-        prev_id,
-        curr_id,
-        rel_loop_pose,
-        sc_dist,
-        fitness,
-        rmse,
-    ) in raw_loop_candidates:
-        has_neighbor = any(
-            (curr_id + offset) in valid_curr_ids
-            for offset in (-3, -2, -1, 1, 2, 3)
-        )
-        if has_neighbor:
-            print(
-                f"SC Loop Verified: KF {curr_id} <-> {prev_id} "
-                f"(sc_dist={sc_dist:.3f}, fitness={fitness:.3f}, rmse={rmse:.3f}m)"
-            )
-            loop_edges.append((prev_id, curr_id, rel_loop_pose))
 
     submap_cache.clear()
     gc.collect()
+    return odom_edges, loop_candidates
 
+
+def filter_consistent_loop_candidates(
+    candidates: list[LoopCandidate], neighbor_window: int
+) -> list[LoopCandidate]:
+    # 時間的連続性フィルタ: 指定幅以内にループ検出があるペアのみ確定
+    verified_candidates = []
+    valid_curr_ids = {candidate.current_id for candidate in candidates}
+    for candidate in candidates:
+        has_neighbor = any(
+            candidate.current_id + offset in valid_curr_ids
+            for offset in range(-neighbor_window, neighbor_window + 1)
+            if offset != 0
+        )
+        if has_neighbor:
+            print(
+                f"SC Loop Verified: KF {candidate.current_id} <-> "
+                f"{candidate.previous_id} "
+                f"(sc_dist={candidate.scan_context_distance:.3f}, "
+                f"fitness={candidate.fitness:.3f}, rmse={candidate.rmse:.3f}m)"
+            )
+            verified_candidates.append(candidate)
+    return verified_candidates
+
+
+def optimize_pose_graph(
+    keyframes: list[Keyframe],
+    odom_edges: list[OdomEdge],
+    loop_candidates: list[LoopCandidate],
+    raw_candidate_count: int,
+) -> list[np.ndarray]:
+    keyframes_poses = [keyframe.pose for keyframe in keyframes]
+    loop_edges = [
+        (candidate.previous_id, candidate.current_id, candidate.relative_pose)
+        for candidate in loop_candidates
+    ]
     print(
         f"Optimizing pose graph with {len(loop_edges)} verified Scan Context"
-        f" loop closures (from {len(raw_loop_candidates)} candidates)..."
+        f" loop closures (from {raw_candidate_count} candidates)..."
     )
     tmp_npy = "/tmp/gtsam_optimized_poses.npy"
     if os.path.exists(tmp_npy):
@@ -572,22 +646,27 @@ def main():
 
     optimized_poses = list(np.load(tmp_npy))
     print("Pose graph optimization completed!")
+    return optimized_poses
 
-    # --- 3D地図の生成と保存 (チャンク分割マージ) ---
-    print("Merging and downsampling 3D map in chunks...")
-    chunk_size = 200
+
+def merge_keyframe_map(
+    point_clouds: list[np.ndarray],
+    optimized_poses: list[np.ndarray],
+    chunk_size: int,
+    voxel_size: float,
+) -> tuple[np.ndarray, np.ndarray]:
     chunk_xyz_list = []
-    chunk_int_list = []
+    chunk_intensity_list = []
 
-    for start_idx in range(0, len(keyframes), chunk_size):
-        end_idx = min(start_idx + chunk_size, len(keyframes))
-        sub_xyz = []
-        sub_int = []
-
-        for kf, opt_pose in zip(
-            keyframes[start_idx:end_idx], optimized_poses[start_idx:end_idx]
+    for start_idx in range(0, len(point_clouds), chunk_size):
+        end_idx = min(start_idx + chunk_size, len(point_clouds))
+        chunk_xyz = []
+        chunk_intensity = []
+        for xyzi, opt_pose in zip(
+            point_clouds[start_idx:end_idx], optimized_poses[start_idx:end_idx]
         ):
-            xyzi = kf["pts"]
+            if len(xyzi) == 0:
+                continue
             xyz = xyzi[:, :3]
             intensity = xyzi[:, 3]
 
@@ -595,76 +674,69 @@ def main():
             t = opt_pose[:3, 3].astype(np.float32)
             xyz_transformed = (xyz @ R.T) + t
 
-            sub_xyz.append(xyz_transformed)
-            sub_int.append(intensity)
+            chunk_xyz.append(xyz_transformed)
+            chunk_intensity.append(intensity)
 
-        c_xyz, c_int = voxel_downsample_xyzi(
-            np.vstack(sub_xyz), np.concatenate(sub_int), voxel_size=0.3
-        )
-        chunk_xyz_list.append(c_xyz)
-        chunk_int_list.append(c_int)
-        del sub_xyz, sub_int
+        if chunk_xyz:
+            downsampled_xyz, downsampled_intensity = voxel_downsample_xyzi(
+                np.vstack(chunk_xyz),
+                np.concatenate(chunk_intensity),
+                voxel_size=voxel_size,
+            )
+            chunk_xyz_list.append(downsampled_xyz)
+            chunk_intensity_list.append(downsampled_intensity)
+        del chunk_xyz, chunk_intensity
         gc.collect()
 
-    ds_xyz, ds_intensity = voxel_downsample_xyzi(
+    if not chunk_xyz_list:
+        return np.empty((0, 3), dtype=np.float32), np.empty(0, dtype=np.float32)
+
+    return voxel_downsample_xyzi(
         np.vstack(chunk_xyz_list),
-        np.concatenate(chunk_int_list),
-        voxel_size=0.3,
+        np.concatenate(chunk_intensity_list),
+        voxel_size=voxel_size,
     )
 
-    save_xyzi_pcd("map_optimized.pcd", ds_xyz, ds_intensity)
+
+def save_optimized_maps(
+    keyframes: list[Keyframe],
+    optimized_poses: list[np.ndarray],
+    config: SlamConfig,
+) -> None:
+    print("Merging and downsampling 3D map in chunks...")
+    map_xyz, map_intensity = merge_keyframe_map(
+        [keyframe.pts for keyframe in keyframes],
+        optimized_poses,
+        chunk_size=config.map_chunk_size,
+        voxel_size=config.map_voxel_size,
+    )
+    if len(map_xyz) == 0:
+        raise ValueError("Cannot save the optimized map: no points were available.")
+    save_xyzi_pcd("map_optimized.pcd", map_xyz, map_intensity)
     print(
-        f"Saved high-precision 3D maps ({len(ds_xyz)} points, XYZI) "
+        f"Saved high-precision 3D maps ({len(map_xyz)} points, XYZI) "
     )
 
     # --- 路面付近 3D地図の生成と保存 (分解能 1cm) ---
     print("Merging and downsampling 1cm ground point cloud map...")
-    g_chunk_size = 50
-    g_chunk_xyz_list = []
-    g_chunk_int_list = []
-
-    for start_idx in range(0, len(keyframes), g_chunk_size):
-        end_idx = min(start_idx + g_chunk_size, len(keyframes))
-        sub_xyz = []
-        sub_int = []
-
-        for kf, opt_pose in zip(
-            keyframes[start_idx:end_idx], optimized_poses[start_idx:end_idx]
-        ):
-            g_xyzi = kf["ground_pts"]
-            if len(g_xyzi) == 0:
-                continue
-            xyz = g_xyzi[:, :3]
-            intensity = g_xyzi[:, 3]
-
-            R = opt_pose[:3, :3].astype(np.float32)
-            t = opt_pose[:3, 3].astype(np.float32)
-            xyz_transformed = (xyz @ R.T) + t
-
-            sub_xyz.append(xyz_transformed)
-            sub_int.append(intensity)
-
-        if len(sub_xyz) > 0:
-            c_xyz, c_int = voxel_downsample_xyzi(
-                np.vstack(sub_xyz), np.concatenate(sub_int), voxel_size=0.01
-            )
-            g_chunk_xyz_list.append(c_xyz)
-            g_chunk_int_list.append(c_int)
-        del sub_xyz, sub_int
-        gc.collect()
-
-    if len(g_chunk_xyz_list) > 0:
-        ground_xyz, ground_intensity = voxel_downsample_xyzi(
-            np.vstack(g_chunk_xyz_list),
-            np.concatenate(g_chunk_int_list),
-            voxel_size=0.01,
-        )
+    ground_xyz, ground_intensity = merge_keyframe_map(
+        [keyframe.ground_pts for keyframe in keyframes],
+        optimized_poses,
+        chunk_size=config.ground_map_chunk_size,
+        voxel_size=config.ground_map_voxel_size,
+    )
+    if len(ground_xyz) > 0:
         save_xyzi_pcd("ground_points.pcd", ground_xyz, ground_intensity)
         print(
             f"Saved 1cm ground 3D map ({len(ground_xyz)} points, XYZI) to 'ground_points.pcd'"
         )
 
-    # --- 軌跡の可視化 (XY平面) ---
+
+def plot_trajectories(
+    odom_poses: list[np.ndarray],
+    optimized_poses: list[np.ndarray],
+    gt_poses: list[np.ndarray],
+) -> None:
     odom_xy = np.array([p[:2, 3] for p in odom_poses])
     opt_xy = np.array([p[:2, 3] for p in optimized_poses])
 
@@ -706,6 +778,32 @@ def main():
     plt.grid(True)
     plt.savefig("trajectory.png")
     print("Saved trajectory plot to 'trajectory.png'")
+
+
+def main() -> None:
+    config = SlamConfig()
+    clouds, gt_poses = load_kitti_mcap(str(config.bag_path))
+
+    odom_poses, keyframes, scan_context = run_odometry_and_build_keyframes(
+        clouds, config
+    )
+    del clouds
+    gc.collect()
+
+    odom_edges, loop_candidates = detect_loop_candidates(
+        keyframes, scan_context, config
+    )
+    verified_candidates = filter_consistent_loop_candidates(
+        loop_candidates, config.loop_neighbor_window
+    )
+    optimized_poses = optimize_pose_graph(
+        keyframes,
+        odom_edges,
+        verified_candidates,
+        raw_candidate_count=len(loop_candidates),
+    )
+    save_optimized_maps(keyframes, optimized_poses, config)
+    plot_trajectories(odom_poses, optimized_poses, gt_poses)
 
 
 if __name__ == "__main__":
