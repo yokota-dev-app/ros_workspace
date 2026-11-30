@@ -309,6 +309,7 @@ private:
     publish_pose(last_transform_, message->header);
 
     sensor_msgs::msg::PointCloud2 aligned_message;
+    pcl::transformPointCloud(*scan, aligned, last_transform_);
     pcl::toROSMsg(aligned, aligned_message);
     aligned_message.header.stamp = now();
     aligned_message.header.frame_id = map_frame_;
