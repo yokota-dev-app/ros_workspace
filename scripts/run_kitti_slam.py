@@ -12,39 +12,8 @@ from scipy.spatial.transform import Rotation
 
 
 # ==========================================
-# 1. 軽量バイナリPLY / PCD書き出し & ボクセル間引き
+# 1. 軽量バイナリPCD書き出し & ボクセル間引き
 # ==========================================
-def save_xyzi_ply(filename: str, xyz: np.ndarray, intensity: np.ndarray):
-    """x, y, z, intensity (各float32、計16バイト/点) のバイナリPLYを直接書き出す"""
-    n_points = len(xyz)
-    header = (
-        "ply\n"
-        "format binary_little_endian 1.0\n"
-        f"element vertex {n_points}\n"
-        "property float x\n"
-        "property float y\n"
-        "property float z\n"
-        "property float intensity\n"
-        "end_header\n"
-    )
-
-    dtype = np.dtype([
-        ("x", "<f4"),
-        ("y", "<f4"),
-        ("z", "<f4"),
-        ("intensity", "<f4"),
-    ])
-    vertices = np.empty(n_points, dtype=dtype)
-    vertices["x"] = xyz[:, 0]
-    vertices["y"] = xyz[:, 1]
-    vertices["z"] = xyz[:, 2]
-    vertices["intensity"] = intensity.ravel()
-
-    with open(filename, "wb") as f:
-        f.write(header.encode("ascii"))
-        vertices.tofile(f)
-
-
 def save_xyzi_pcd(filename: str, xyz: np.ndarray, intensity: np.ndarray):
     """PCL/ROS 2標準の PointXYZI 形式 (バイナリPCD v0.7) を直接書き出す"""
     n_points = len(xyz)
@@ -484,7 +453,9 @@ def main():
             ds_xyzi = np.hstack([ds_xyz, ds_int[:, None]])
 
             # 2. 路面付近点群用 (KITTI Velodyne高さは約1.73mなので、z=-1.73m前後を抽出して1cm間引き)
-            ground_mask = (xyzi[:, 2] >= -2.2) & (xyzi[:, 2] <= -1.2)
+            VELODYNE_HEIGHT = 1.73
+            ground_offset = 0.3  # 地面からのオフセット
+            ground_mask = (xyzi[:, 2] >= -VELODYNE_HEIGHT - ground_offset) & (xyzi[:, 2] <= -VELODYNE_HEIGHT + ground_offset)
             g_raw = xyzi[ground_mask]
             g_xyz, g_int = voxel_downsample_xyzi(
                 g_raw[:, :3], g_raw[:, 3], voxel_size=0.01
@@ -641,7 +612,6 @@ def main():
         voxel_size=0.3,
     )
 
-    # save_xyzi_ply("map_optimized.ply", ds_xyz, ds_intensity)
     save_xyzi_pcd("map_optimized.pcd", ds_xyz, ds_intensity)
     print(
         f"Saved high-precision 3D maps ({len(ds_xyz)} points, XYZI) "
