@@ -44,3 +44,20 @@
 5. フレーム順にLiDAR、画像、任意のposeとTFをシリアライズして書きます。500フレームごと（最終フレームを含む）に進捗を出します。
 
 ファイル不在、件数不一致、無効なpose行（12値以外）、壊れたLiDARバイナリ、画像読込失敗、出力先重複はエラーです。途中I/O障害時のロールバックや部分bagの自動削除は実装されていません。
+
+## KITTI Raw drive変換
+
+`kitti_raw_drive_to_rosbag2.py`はRaw drive配下の`image_02`または`image_03`のカラー画像1系統、`velodyne_points`、`oxts`を読み、`rosbag2_py.SequentialWriter`でrosbag2へ書きます。既定の画像は左カラー画像`image_02`です。
+
+| トピック | 型 | 内容 |
+|---|---|---|
+| `/velodyne_points` | `sensor_msgs/msg/PointCloud2` | little-endian float32のx/y/z/intensity |
+| `/camera/image_color` | `sensor_msgs/msg/Image` | BGR `bgr8`画像 |
+| `/oxts/imu` | `sensor_msgs/msg/Imu` | roll/pitch/yawからの姿勢、wx/wy/wz、ax/ay/az |
+| `/oxts/twist` | `geometry_msgs/msg/TwistStamped` | vf/vl/vuをlinear、wf/wl/wuをangularへ格納 |
+| `/oxts/navsat_fix` | `sensor_msgs/msg/NavSatFix` | lat/lon/alt |
+| `/oxts/raw` | `std_msgs/msg/Float64MultiArray` | OXTSの30数値を`dataformat.txt`順で保持 |
+
+各ストリームはそれぞれの`timestamps.txt`でファイルと対応付けます。KITTIのタイムスタンプはUTCとしてナノ秒精度を保って読み取り、全ストリームを記録時刻でマージしてから書き込みます。`/oxts/raw`の列には数値として記録されたstatus/mode値も含まれます。`NavSatFix`のstatusはGPS fix、測位精度共分散はunknownとして設定します。
+
+この変換は画像とLiDARを時間的に同期するもので、画像への追加色変換・幾何補正やセンサー間の外部較正TF生成は行いません。`--max-messages`はセンサーレコード数を制限し、OXTS 1レコードはIMU、Twist、NavSatFix、rawの4件としてbagに書かれます。

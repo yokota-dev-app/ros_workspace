@@ -2,6 +2,8 @@
 
 `kitti_odom_all_to_rosbag2.py`はKITTI OdometryデータセットのLiDAR、カラー画像、任意の姿勢ファイルをまとめてROS 2 rosbag2に変換します。
 
+`kitti_raw_drive_to_rosbag2.py`はKITTI Rawの1 driveからカラー画像1系統、OXTS、Velodyne点群をROS 2 rosbag2に変換します。
+
 ## 必要環境
 
 ROS 2 HumbleのPython環境と、`rosbag2_py`、ROSメッセージ型、NumPy、OpenCVが必要です。実行前にROS環境をsourceしてください。
@@ -63,3 +65,26 @@ python3 scripts/rosbag/kitti_odom_all_to_rosbag2.py \
 ```bash
 ros2 bag info /data/bags/kitti_00
 ```
+
+## KITTI Raw driveの変換
+
+```bash
+source /opt/ros/humble/setup.bash
+python3 scripts/rosbag/kitti_raw_drive_to_rosbag2.py \
+  --drive-dir /data/KITTI/2011_10_03/2011_10_03_drive_0027_sync \
+  --out /data/bags/kitti_2011_10_03_drive_0027 \
+  --storage mcap
+```
+
+既定では左カラー画像の`image_02`を使います。右カラー画像を使う場合は`--image-camera image_03`を指定します。出力先は既存ディレクトリと重複できません。
+
+| トピック | 型 | 内容 |
+|---|---|---|
+| `/velodyne_points` | `sensor_msgs/msg/PointCloud2` | XYZI点群 |
+| `/camera/image_color` | `sensor_msgs/msg/Image` | 選択したカラー画像（`bgr8`） |
+| `/oxts/imu` | `sensor_msgs/msg/Imu` | 姿勢、車体軸角速度、車体軸加速度 |
+| `/oxts/twist` | `geometry_msgs/msg/TwistStamped` | `vf/vl/vu`速度と`wf/wl/wu`角速度 |
+| `/oxts/navsat_fix` | `sensor_msgs/msg/NavSatFix` | 緯度、経度、高度 |
+| `/oxts/raw` | `std_msgs/msg/Float64MultiArray` | OXTS 30列すべて。列順は`dataformat.txt`の順 |
+
+センサーごとに異なるKITTIのタイムスタンプをUTC時刻として読み、各メッセージheaderとbag記録時刻に設定して時系列順に書き込みます。先頭の少量で試す場合は`--max-messages 20`を指定できます（OXTSレコード1件は4トピックに記録されます）。
