@@ -26,6 +26,8 @@ def generate_launch_description():
         DeclareLaunchArgument('step_size', default_value='1.0'),
         DeclareLaunchArgument('max_path_poses', default_value='5000'),
         DeclareLaunchArgument('max_iterations', default_value='10'),
+        DeclareLaunchArgument('ndt_num_threads', default_value='8'),
+        DeclareLaunchArgument('ndt_search_method', default_value='DIRECT7'),
         Node(
             package='ndt_matching',
             executable='ndt_matching_node',
@@ -47,6 +49,8 @@ def generate_launch_description():
                 'transformation_epsilon': LaunchConfiguration('transformation_epsilon'),
                 'step_size': LaunchConfiguration('step_size'),
                 'max_iterations': LaunchConfiguration('max_iterations'),
+                'ndt_num_threads': LaunchConfiguration('ndt_num_threads'),
+                'ndt_search_method': LaunchConfiguration('ndt_search_method'),
                 'max_path_poses': LaunchConfiguration('max_path_poses'),
                 'use_sim_time': LaunchConfiguration('use_sim_time'),
             }],

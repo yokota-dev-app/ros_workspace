@@ -14,8 +14,8 @@
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
 #include <pcl/point_types.h>
-#include <pcl/registration/ndt.h>
 #include <pcl_conversions/pcl_conversions.h>
+#include <pclomp/ndt_omp.h>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/path.hpp>
@@ -47,7 +47,7 @@ class NdtMatching final : public rclcpp::Node
 public:
   NdtMatching()
   : Node("ndt_matching"),
-    ndt_(std::make_shared<pcl::NormalDistributionsTransform<PointT, PointT>>()),
+    ndt_(std::make_shared<pclomp::NormalDistributionsTransform<PointT, PointT>>()),
     tf_broadcaster_(std::make_unique<tf2_ros::TransformBroadcaster>(*this))
   {
     const auto map_path = declare_parameter<std::string>("map_pcd", "");
@@ -69,6 +69,8 @@ public:
     scan_leaf_size_ = declare_parameter<double>("scan_leaf_size", 2.0);
     ndt_resolution_ = declare_parameter<double>("ndt_resolution", 2.0);
     max_iterations_ = declare_parameter<int>("max_iterations", 10);
+    ndt_num_threads_ = declare_parameter<int>("ndt_num_threads", 8);
+    ndt_search_method_ = declare_parameter<std::string>("ndt_search_method", "DIRECT7");
     transformation_epsilon_ = declare_parameter<double>("transformation_epsilon", 0.01);
     step_size_ = declare_parameter<double>("step_size", 1.0);
     if (map_path.empty()) {
@@ -99,8 +101,17 @@ public:
     if (max_iterations_ <= 0) {
       throw std::invalid_argument("'max_iterations' must be positive");
     }
+    if (ndt_num_threads_ <= 0) {
+      throw std::invalid_argument("'ndt_num_threads' must be positive");
+    }
     if (max_path_poses_ <= 1) {
       throw std::invalid_argument("'max_path_poses' must be greater than one");
+    }
+    if (ndt_search_method_ != "KDTREE" && ndt_search_method_ != "DIRECT26" &&
+      ndt_search_method_ != "DIRECT7" && ndt_search_method_ != "DIRECT1")
+    {
+      throw std::invalid_argument(
+              "'ndt_search_method' must be KDTREE, DIRECT26, DIRECT7, or DIRECT1");
     }
 
     CloudT::Ptr loaded_map(new CloudT);
@@ -127,6 +138,16 @@ public:
     ndt_->setStepSize(step_size_);
     ndt_->setResolution(static_cast<float>(ndt_resolution_));
     ndt_->setMaximumIterations(max_iterations_);
+    ndt_->setNumThreads(ndt_num_threads_);
+    if (ndt_search_method_ == "KDTREE") {
+      ndt_->setNeighborhoodSearchMethod(pclomp::KDTREE);
+    } else if (ndt_search_method_ == "DIRECT26") {
+      ndt_->setNeighborhoodSearchMethod(pclomp::DIRECT26);
+    } else if (ndt_search_method_ == "DIRECT1") {
+      ndt_->setNeighborhoodSearchMethod(pclomp::DIRECT1);
+    } else {
+      ndt_->setNeighborhoodSearchMethod(pclomp::DIRECT7);
+    }
     const Eigen::Matrix4f initial_transform = make_initial_transform();
     update_local_map(initial_transform.block<3, 1>(0, 3));
 
@@ -328,7 +349,7 @@ private:
     path_publisher_->publish(path_);
   }
 
-  std::shared_ptr<pcl::NormalDistributionsTransform<PointT, PointT>> ndt_;
+  std::shared_ptr<pclomp::NormalDistributionsTransform<PointT, PointT>> ndt_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   CloudT::Ptr target_map_;
   CloudT::Ptr map_cloud_;
@@ -352,6 +373,8 @@ private:
   double transformation_epsilon_{0.01};
   double step_size_{1.0};
   int max_iterations_{10};
+  int ndt_num_threads_{8};
+  std::string ndt_search_method_{"DIRECT7"};
   int max_path_poses_{5000};
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr subscription_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_publisher_;
