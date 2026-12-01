@@ -11,5 +11,6 @@ metadata.yaml
 
 *.pgw
 *.xml
+!/src/traversability_detection/package.xml
 *.png
 *.pyc

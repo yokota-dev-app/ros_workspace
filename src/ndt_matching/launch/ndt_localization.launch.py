@@ -30,7 +30,7 @@ def generate_launch_description():
         DeclareLaunchArgument('initial_pitch', default_value='0.0'),
         DeclareLaunchArgument('initial_yaw', default_value='0.0'),
         DeclareLaunchArgument('map_leaf_size', default_value='1.0'),
-        DeclareLaunchArgument('map_crop_size', default_value='200.0'),
+        DeclareLaunchArgument('map_crop_size', default_value='150.0'),
         DeclareLaunchArgument('scan_leaf_size', default_value='0.5'),
         DeclareLaunchArgument('ndt_resolution', default_value='2.0'),
         DeclareLaunchArgument('transformation_epsilon', default_value='0.01'),
